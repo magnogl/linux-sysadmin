@@ -1,6 +1,6 @@
 # Hardening base: Ubuntu Server 24.04 (lab Proxmox)
 
-Nov 28, 2026 · 
+Nov 28, 2026 · @Magnum
 
 ## Objetivo e premissas
 
@@ -44,7 +44,16 @@ sudo dpkg-reconfigure -plow unattended-upgrades
 cat /etc/apt/apt.conf.d/20auto-upgrades
 ```
 
-`unattended-upgrades` ("atualizações sem supervisão") instala sozinho os patches do repositório `noble-security`. `dpkg-reconfigure` (Debian package) refaz as perguntas de configuração do pacote; `-plow` mostra todas, inclusive as de prioridade baixa. Responda **Yes**. O arquivo final precisa ter `Update-Package-Lists "1"` e `Unattended-Upgrade "1"`.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo apt update` | `sudo` (superuser do) executa como root. `apt` (Advanced Package Tool) com `update` baixa dos repositórios a lista atual de pacotes e versões | sem a lista nova o apt não enxerga as correções publicadas depois da ISO |
+| `&&` | operador do shell: só roda o próximo comando se o anterior terminar sem erro | se o `update` falhar (rede, DNS), o upgrade não roda em cima de uma lista velha |
+| `sudo apt full-upgrade -y` | instala todas as atualizações, inclusive as que precisam instalar ou remover pacotes (como um kernel novo); `-y` responde sim | o `upgrade` simples retém essas atualizações, e o kernel costuma ser justamente a correção de segurança |
+| `sudo apt install -y unattended-upgrades` | garante que o pacote está instalado (no Server ele já vem) | mantém o passo válido numa imagem mínima que não o traga |
+| `sudo dpkg-reconfigure -plow unattended-upgrades` | `dpkg` (Debian package) refaz as perguntas de configuração do pacote; `-plow` mostra todas, inclusive as de prioridade baixa. Responda **Yes** | é o que grava o `20auto-upgrades` e liga a execução diária |
+| `cat /etc/apt/apt.conf.d/20auto-upgrades` | `cat` (concatenate) imprime o arquivo na tela | confirmar `Update-Package-Lists "1"` (atualiza a lista todo dia) e `Unattended-Upgrade "1"` (instala todo dia) |
+
+Por padrão o `unattended-upgrades` instala só o que vem de `noble-security`. Correções de segurança entram sozinhas; mudanças de versão funcional continuam passando por você.
 
 ### Passo 2: Hostname, fuso e sincronismo de hora
 
@@ -55,7 +64,14 @@ sudo timedatectl set-timezone America/Sao_Paulo
 timedatectl
 ```
 
-`hostnamectl` e `timedatectl` são os "control" do systemd para nome do host e data/hora. Esperado: `System clock synchronized: yes` e `NTP service: active`. Hora errada invalida correlação de logs e quebra certificados TLS (e o etcd do Kubernetes).
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo hostnamectl set-hostname lab-docker01` | `hostnamectl` (host name control, do systemd) grava o nome em `/etc/hostname` e aplica na hora | o nome aparece no prompt, nos logs e no Proxmox; no Kubernetes ele vira o nome do nó e precisa ser único |
+| `sudo sed -i 's/^127.0.1.1.*/127.0.1.1 lab-docker01/' /etc/hosts` | `sed` (stream editor) com `-i` (in place) edita o arquivo direto. `s/antigo/novo/` substitui; `^127.0.1.1.*` casa a linha inteira que começa com 127.0.1.1 | o Ubuntu resolve o próprio nome por essa linha; com o nome antigo, todo `sudo` demora e avisa `unable to resolve host` |
+| `sudo timedatectl set-timezone America/Sao_Paulo` | `timedatectl` (time and date control) ajusta o fuso horário | logs no horário local facilitam cruzar eventos com o relógio do PC e do Proxmox |
+| `timedatectl` | sem argumentos, mostra o status do relógio | confirmar `System clock synchronized: yes` e `NTP service: active` (serviço `systemd-timesyncd`) |
+
+Hora errada invalida a correlação de logs e quebra certificados TLS e o etcd do Kubernetes.
 
 ### Passo 3: Root bloqueado e sudo auditado
 
@@ -65,13 +81,25 @@ sudo passwd -l root
 id labadm
 ```
 
-`passwd -S` (status) deve mostrar `L` (locked): no Ubuntu o root já vem sem senha, o `-l` (lock) só garante. `id labadm` precisa listar o grupo `sudo`.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo passwd -S root` | `passwd` (password) com `-S` (status) mostra o estado da conta: `L` = travada (locked), `P` = senha válida, `NP` = sem senha | confirmar que não existe senha de root utilizável |
+| `sudo passwd -l root` | `-l` (lock) põe um `!` na frente do hash da senha em `/etc/shadow`, o que invalida qualquer senha | no Ubuntu o root já vem travado; o comando garante isso mesmo que alguém tenha definido uma senha antes |
+| `id labadm` | mostra UID, GID e os grupos do usuário | o grupo `sudo` dá poder administrativo ao `labadm`; sem ele, travar o root deixa a VM sem administrador |
 
-Crie a política do sudo com o `visudo` (vi + sudo: editor que valida a sintaxe antes de salvar; um sudoers quebrado tira o sudo de todo mundo):
+Com o root travado, toda ação administrativa passa pelo sudo e fica registrada com o nome de quem executou. Uma conta root compartilhada não deixa esse rastro.
+
+Crie a política do sudo num arquivo à parte em `/etc/sudoers.d/`:
 
 ```bash
 sudo visudo -f /etc/sudoers.d/90-hardening
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo visudo -f /etc/sudoers.d/90-hardening` | `visudo` (vi + sudo) abre o arquivo num editor (no Ubuntu, o nano) e valida a sintaxe ao salvar; `-f` (file) indica qual arquivo | um sudoers com erro tira o sudo de todo mundo, e com o root travado isso trancaria a VM. Um arquivo separado em `sudoers.d` não é sobrescrito quando o pacote `sudo` atualiza o `/etc/sudoers` |
+
+Conteúdo do arquivo:
 
 ```
 Defaults use_pty
@@ -83,7 +111,7 @@ Defaults timestamp_timeout=5
 - `logfile`: todo uso de sudo vai para `/var/log/sudo.log`, além do `auth.log`
 - `timestamp_timeout=5`: o sudo volta a pedir senha após 5 minutos (o padrão é 15)
 
-Valide com `sudo visudo -c`; o esperado é `parsed OK` em todos os arquivos.
+Valide com `sudo visudo -c`: o `-c` (check) relê o `/etc/sudoers` e tudo em `sudoers.d` sem abrir editor. O esperado é `parsed OK` em cada arquivo.
 
 ### Passo 4: SSH só por chave, sem root
 
@@ -94,6 +122,14 @@ sudo groupadd sshusers
 sudo usermod -aG sshusers labadm
 sudo nano /etc/ssh/sshd_config.d/00-hardening.conf
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo groupadd sshusers` | `groupadd` (group add) cria o grupo local `sshusers` | a diretiva `AllowGroups` do sshd vai liberar só quem estiver nele |
+| `sudo usermod -aG sshusers labadm` | `usermod` (user modify): `-G` define grupos suplementares e `-a` (append) acrescenta sem remover os atuais | sem o `-a`, o `labadm` sairia do grupo `sudo` e a VM ficaria sem administrador |
+| `sudo nano /etc/ssh/sshd_config.d/00-hardening.conf` | abre (ou cria) o arquivo no editor nano | arquivo separado: atualizações do `openssh-server` não o sobrescrevem, e desfazer é só mover o arquivo |
+
+Conteúdo do arquivo:
 
 ```
 PermitRootLogin no
@@ -131,13 +167,23 @@ sudo sshd -t && sudo systemctl restart ssh
 sudo sshd -T | grep -Ei '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|allowgroups|maxauthtries)'
 ```
 
-`sshd -t` (test) só valida; `-T` (test extended) imprime a configuração que está valendo depois de juntar todos os arquivos. **Sem fechar a sessão atual**, abra uma nova no mRemoteNG. Do PowerShell, confirme que a senha foi recusada:
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo sshd -t` | `sshd` (SSH daemon) com `-t` (test) valida a sintaxe de todos os arquivos e sai sem alterar nada | um erro de sintaxe impede o sshd de subir no restart e derruba o acesso remoto |
+| `&& sudo systemctl restart ssh` | `systemctl` (system control) reinicia o serviço `ssh`, só se o teste passou | aplica a configuração nova; sessões já abertas continuam vivas |
+| `sudo sshd -T \| grep -Ei '...'` | `-T` (test extended) imprime a configuração efetiva depois de juntar todos os arquivos. `grep` (global regular expression print) filtra as linhas: `-E` ativa regex estendida para usar `(a\|b)`, `-i` ignora maiúsculas | confere o valor que vale de fato, e não o que está escrito num arquivo que pode ter sido sobreposto |
+
+**Sem fechar a sessão atual**, abra uma nova no mRemoteNG. Se a nova entrar, a configuração está certa. Se falhar, a sessão antiga é sua saída para corrigir. Depois, do PowerShell, confirme que a senha foi recusada:
 
 ```powershell
 ssh -o PubkeyAuthentication=no labadm@10.10.0.50
 ```
 
-Esperado: `Permission denied (publickey)`.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `ssh -o PubkeyAuthentication=no labadm@10.10.0.50` | o cliente OpenSSH do Windows conecta com `-o` (option) desligando o uso de chave, então só resta tentar senha | prova, pelo lado de fora, que o servidor recusa senha |
+
+Esperado: `Permission denied (publickey)`. A mensagem lista `publickey` como único método aceito.
 
 ### Passo 5: Firewall UFW
 
@@ -150,7 +196,14 @@ sudo ufw enable
 sudo ufw status verbose
 ```
 
-`ufw` = Uncomplicated Firewall, uma interface simples sobre o nftables. A regra de SSH entra **antes** do `enable`; caso contrário, você se tranca para fora. `limit` bloqueia temporariamente o IP que abrir 6 ou mais conexões em 30 s. O `enable` avisa que pode derrubar sessões SSH; responda `y`.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo ufw default deny incoming` | `ufw` (Uncomplicated Firewall, interface simples sobre o nftables) define a política padrão de entrada como descartar | tudo que não for liberado explicitamente fica fechado; um serviço instalado depois não fica exposto por acidente |
+| `sudo ufw default allow outgoing` | define a política padrão de saída como permitir | a VM precisa sair para apt, NTP, DNS e registries de imagens |
+| `sudo ufw limit 22/tcp comment 'SSH'` | libera a porta 22/TCP com limitação de taxa; `comment` grava o motivo na regra | o `limit` bloqueia temporariamente o IP que abrir 6 ou mais conexões em 30 s, o que corta força bruta |
+| `sudo ufw logging low` | registra pacotes bloqueados em `/var/log/ufw.log`, em nível baixo | dá visibilidade de varreduras sem encher o disco |
+| `sudo ufw enable` | ativa o firewall agora e no boot. Avisa que pode derrubar sessões SSH; responda `y` | a regra da 22 já existe, então a sessão atual continua. Por isso a ordem: regra antes do `enable` |
+| `sudo ufw status verbose` | mostra as políticas padrão, o nível de log e as regras | conferir `Status: active`, `deny (incoming)` e a 22/tcp em `LIMIT IN` |
 
 ### Passo 6: Parâmetros de kernel (sysctl)
 
@@ -185,7 +238,23 @@ fs.suid_dumpable = 0
 sudo sysctl --system
 ```
 
-`sysctl` = system control, ajusta parâmetros do kernel em tempo de execução. Aqui a ordem é a inversa do sshd: em `/etc/sysctl.d/` o **último** arquivo lido vence, por isso o prefixo `90`. Ficam de fora de propósito `net.ipv4.ip_forward` e `rp_filter`: Docker e Kubernetes dependem de forwarding ligado, e `rp_filter` estrito quebra plugins CNI.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo nano /etc/sysctl.d/90-hardening.conf` | cria o arquivo de parâmetros do kernel | tudo em `/etc/sysctl.d/` é carregado a cada boot. Aqui vale o **último** arquivo lido (o inverso do sshd), por isso o prefixo `90`, que vence os padrões do sistema |
+| `sudo sysctl --system` | `sysctl` (system control) relê todos os arquivos de configuração em ordem e aplica os valores no kernel em execução | aplica sem reboot e imprime cada valor carregado, o que já serve de conferência |
+
+| Parâmetro | O que faz | Por quê |
+| --- | --- | --- |
+| `accept_redirects = 0` | ignora mensagens ICMP Redirect, que pedem para o host trocar a rota | um atacante na mesma rede usaria redirect para passar o tráfego por ele (man-in-the-middle) |
+| `secure_redirects = 0` | ignora redirects mesmo quando parecem vir do gateway | o endereço do gateway pode ser forjado |
+| `send_redirects = 0` | a VM não envia redirects | quem anuncia rota é roteador; Docker e Kubernetes roteiam internamente e não devem anunciar nada na LAN |
+| `accept_source_route = 0` | recusa pacotes que trazem o caminho definido pela origem | source routing permite contornar firewall e filtros de rota |
+| `log_martians = 1` | registra pacotes com origem impossível (ex.: 127.x chegando pela rede) | é sinal de spoofing ou de rede mal configurada |
+| `kernel.kptr_restrict = 2` | esconde endereços de memória do kernel em `/proc` para todos, inclusive root | esses endereços ajudam exploits a contornar o KASLR (aleatorização do kernel na memória) |
+| `kernel.dmesg_restrict = 1` | só root lê o buffer do kernel (`dmesg`) | o buffer vaza endereços e detalhes de hardware. Já é o padrão do Ubuntu; fica explícito para auditoria |
+| `fs.suid_dumpable = 0` | programas SUID não geram core dump | o dump de um processo privilegiado pode conter senhas e chaves que estavam na memória |
+
+Cada parâmetro de rede aparece duas vezes: `all` vale para as interfaces que já existem, e `default`, para as criadas depois (como `docker0` e as `veth` dos containers). Ficam de fora de propósito `net.ipv4.ip_forward` e `rp_filter`: Docker e Kubernetes dependem de forwarding ligado, e `rp_filter` estrito quebra plugins CNI.
 
 ### Passo 7: Serviços e portas desnecessários
 
@@ -194,14 +263,23 @@ sudo ss -tulpn
 systemctl list-unit-files --type=service --state=enabled
 ```
 
-`ss` = socket statistics (`-t` TCP, `-u` UDP, `-l` escutando, `-p` processo, `-n` numérico). Numa VM recém-instalada só deve haver a 22 (sshd) e a 53 em 127.0.0.53 (resolvedor local). Na VM do lab dá para remover dois itens com segurança:
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo ss -tulpn` | `ss` (socket statistics) lista os sockets: `-t` TCP, `-u` UDP, `-l` só os que escutam, `-p` processo dono, `-n` números em vez de nomes | cada porta escutando é superfície de ataque; o inventário mostra o que realmente precisa existir |
+| `systemctl list-unit-files --type=service --state=enabled` | lista os serviços configurados para subir no boot | serviço habilitado e sem uso consome RAM e pode ser explorado |
+
+Numa VM recém-instalada só deve haver a 22 (sshd) e a 53 em 127.0.0.53, o resolvedor local do `systemd-resolved`, acessível só de dentro da VM. Na VM do lab dá para remover dois itens com segurança:
 
 ```bash
 sudo apt purge -y snapd && sudo apt-mark hold snapd
 sudo systemctl disable --now multipathd.service multipathd.socket
 ```
 
-O `multipathd` gerencia múltiplos caminhos para storage SAN, o que não existe num disco virtual do Proxmox.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo apt purge -y snapd` | `purge` remove o pacote junto com os arquivos de configuração (o `remove` deixaria a configuração) | o snapd é um daemon que roda como root e atualiza pacotes snap sozinho; nada do lab usa snap |
+| `&& sudo apt-mark hold snapd` | `apt-mark` marca o pacote como retido (hold) | impede que outro pacote traga o snapd de volta como dependência num upgrade |
+| `sudo systemctl disable --now multipathd.service multipathd.socket` | `disable` tira do boot e `--now` também para agora. O `.socket` sai junto para o serviço não ser religado por ativação via socket | o multipathd gerencia múltiplos caminhos para storage SAN, o que não existe num disco virtual do Proxmox |
 
 ### Passo 8: AppArmor e limite de logs
 
@@ -209,7 +287,11 @@ O `multipathd` gerencia múltiplos caminhos para storage SAN, o que não existe 
 sudo aa-status | head -n 4
 ```
 
-`aa` = AppArmor. Esperado: `apparmor module is loaded` e perfis em `enforce mode`. Ele já vem ativo no Ubuntu; o passo é só conferir.
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo aa-status \| head -n 4` | `aa-status` (AppArmor status) mostra se o módulo está carregado e quantos perfis estão em modo enforce ou complain. O `\|` (pipe) passa a saída para o `head`, que mostra só as `-n 4` primeiras linhas | o AppArmor confina programas (sshd, containers Docker) ao que o perfil permite: mesmo invadido, o processo fica limitado. Já vem ativo, o passo só confere |
+
+Esperado: `apparmor module is loaded` e perfis em `enforce mode`.
 
 O journal do systemd é persistente no Ubuntu. Limite o tamanho para não encher o disco de 32 GB:
 
@@ -220,11 +302,22 @@ sudo systemctl restart systemd-journald
 journalctl --disk-usage
 ```
 
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo mkdir -p /etc/systemd/journald.conf.d` | `mkdir` (make directory) cria a pasta; `-p` (parents) não dá erro se ela já existir | o journald lê ajustes de arquivos nessa pasta, sem precisar editar o `journald.conf` original |
+| `printf '[Journal]\nSystemMaxUse=500M\n' \| sudo tee .../90-limit.conf` | `printf` (print formatted) gera o texto, com `\n` virando quebra de linha; `tee` grava o que recebe no arquivo, rodando como root | um `sudo printf ... > arquivo` falharia, porque o redirecionamento `>` é feito pelo seu shell sem root. `SystemMaxUse` limita o journal a 500 MB |
+| `sudo systemctl restart systemd-journald` | reinicia o serviço de logs | aplica o limite novo |
+| `journalctl --disk-usage` | `journalctl` (journal control) mostra quanto disco o journal ocupa | confirma que ficou abaixo de 500 MB |
+
 ### Passo 9: Reboot e snapshot
 
 ```bash
 sudo reboot
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo reboot` | reinicia a VM | carrega o kernel novo do Passo 1 e prova que SSH, firewall e sysctl sobem sozinhos no boot, sem depender de nada feito à mão |
 
 Depois que a VM voltar e o SSH por chave funcionar, no Proxmox: **Snapshots > Take Snapshot** com o nome `base-hardening`. É o ponto de retorno de todos os labs dessa VM.
 
@@ -238,6 +331,11 @@ Porta publicada pelo Docker ignora o UFW. O Docker grava as próprias regras de 
 docker run -d -p 127.0.0.1:8080:80 nginx
 ssh -L 8080:127.0.0.1:8080 labadm@10.10.0.50   # no PC, depois abra http://localhost:8080
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `docker run -d -p 127.0.0.1:8080:80 nginx` | `run` cria e inicia um container; `-d` (detached) roda em segundo plano; `-p IP:porta_host:porta_container` publica a porta 80 do container só no loopback da VM | o Docker não publica na rede, então o desvio do UFW não expõe nada |
+| `ssh -L 8080:127.0.0.1:8080 labadm@10.10.0.50` | rodado no PC: `-L` (local forward) abre a 8080 do PC e encaminha pelo túnel SSH até 127.0.0.1:8080 da VM | acesso pelo navegador sem abrir porta no firewall, com o tráfego cifrado dentro do SSH |
 
 Padrões do daemon em `/etc/docker/daemon.json`:
 
@@ -255,6 +353,11 @@ sudo systemctl restart docker
 docker info | grep -Ei 'logging driver|live restore'
 ```
 
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo systemctl restart docker` | reinicia o daemon `dockerd` | o `daemon.json` só é lido na inicialização |
+| `docker info \| grep -Ei 'logging driver\|live restore'` | `docker info` mostra a configuração do daemon; o `grep` filtra as duas linhas de interesse | confirma `Logging Driver: json-file` e `Live Restore Enabled: true` |
+
 O `log-opts` impede que um container verboso encha o disco. O `live-restore` mantém os containers rodando durante um restart do daemon. O `no-new-privileges` bloqueia ganho de privilégio via SUID dentro do container; imagens que dependem de `sudo` internamente param de funcionar com ele.
 
 O grupo `docker` equivale a root no host. Só o `labadm` entra nele.
@@ -267,6 +370,11 @@ O kubelet não sobe com swap ativo, e o Ubuntu instalado pela ISO cria `/swap.im
 sudo swapoff -a
 sudo sed -i '/swap.img/ s/^/#/' /etc/fstab
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo swapoff -a` | desliga agora todas (`-a`, all) as áreas de swap | o kubelet recusa iniciar com swap ativo, porque o agendamento de pods conta com a RAM real do nó |
+| `sudo sed -i '/swap.img/ s/^/#/' /etc/fstab` | na linha que contém `swap.img`, troca o início da linha (`^`) por `#`, comentando a linha | o `fstab` (file systems table) é lido no boot; sem comentar, o swap volta no próximo reboot |
 
 Os parâmetros exigidos pelo Kubernetes (`br_netfilter`, `ip_forward = 1`) ficam num arquivo próprio, `/etc/sysctl.d/99-kubernetes.conf`. Ele é lido depois do `90-hardening.conf` e não conflita com ele.
 
@@ -283,6 +391,8 @@ Portas a liberar no UFW, sempre restritas à rede do lab (`sudo ufw allow from 1
 | Workers | 30000-32767 | TCP | Services NodePort |
 | Todos | 179 | TCP | Calico (BGP) |
 | Todos | 4789 | UDP | Calico (VXLAN) |
+
+No comando de liberação, `allow from 10.10.0.0/24` aceita só origem na rede do lab, `to any port` vale para qualquer IP da VM e `proto` fixa TCP ou UDP. A restrição importa porque essas portas dão controle do cluster: o kubelet na 10250, por exemplo, executa comandos dentro dos pods.
 
 Se pods em nós diferentes não se comunicarem, o primeiro suspeito é a política de FORWARD do UFW (`DEFAULT_FORWARD_POLICY` em `/etc/default/ufw`). O tutorial do kubeadm detalha esse ajuste.
 
@@ -305,6 +415,8 @@ Rode após o reboot do Passo 9. Todos os itens precisam bater antes do snapshot 
 | AppArmor | `sudo aa-status --enabled && echo ok` | `ok` |
 | Journal | `journalctl --disk-usage` | abaixo de 500M |
 
+Os comandos novos da tabela são versões de conferência dos que você já usou. `systemctl is-enabled` responde só `enabled` ou `disabled`, sem a saída longa do `status`. `timedatectl show -p NTPSynchronized` imprime uma única propriedade (`-p`, property) em formato chave=valor, fácil de usar em script. `aa-status --enabled` não imprime nada e só devolve código de saída 0 se o AppArmor estiver ativo; o `&& echo ok` transforma esse código em texto visível. Esse formato é o mesmo que um script de automação usa para validar o hardening.
+
 Para uma nota objetiva, rode o Lynis, auditor de hardening da CISOfy que está no repositório do Ubuntu:
 
 ```bash
@@ -312,6 +424,12 @@ sudo apt install -y lynis
 sudo lynis audit system --quick
 sudo grep -E 'hardening_index|warning\[\]' /var/log/lynis-report.dat
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo apt install -y lynis` | instala o Lynis | auditor open source que testa centenas de controles de hardening e gera um índice de 0 a 100 |
+| `sudo lynis audit system --quick` | `audit system` roda a auditoria do host; `--quick` não pausa entre as seções | mede o resultado de forma objetiva e repetível, em vez de depender de conferência visual |
+| `sudo grep -E 'hardening_index\|warning\[\]' /var/log/lynis-report.dat` | filtra do relatório só o índice e os avisos; o `\[\]` escapa os colchetes, que na regex teriam outro significado | o relatório completo é longo; essas linhas dizem a nota e o que ainda falta corrigir |
 
 Anote o `hardening_index` da VM limpa e do baseline. A diferença mede o efeito deste procedimento, e os `warning[]` restantes indicam o próximo passo.
 
@@ -324,6 +442,12 @@ sudo mv /etc/ssh/sshd_config.d/00-hardening.conf /root/
 sudo systemctl restart ssh
 sudo ufw disable
 ```
+
+| Comando | O que faz | Por quê |
+| --- | --- | --- |
+| `sudo mv /etc/ssh/sshd_config.d/00-hardening.conf /root/` | `mv` (move) tira o arquivo da pasta lida pelo sshd e guarda em `/root` | o sshd volta à configuração anterior, e o arquivo continua disponível para correção |
+| `sudo systemctl restart ssh` | reinicia o sshd | aplica a remoção |
+| `sudo ufw disable` | desativa o firewall agora e no boot, mantendo as regras salvas | descarta o firewall como causa; `sudo ufw enable` reativa com as mesmas regras |
 
 Corrija o problema e volte os arquivos. Se a VM ficar inconsistente, use **Snapshots > Rollback** para a `base-limpa`.
 
